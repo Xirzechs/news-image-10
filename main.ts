@@ -277,7 +277,7 @@ rect(LX, 168, 74, 28, RED);
 drawText(LX + 13, 175, "WAR", 2, WHITE);
 drawText(LX, 206, "ZELENSKYY WARNS OF NEW MASS RUSSIAN STRIKE", 3, INK);
 rect(LX, 240, 120, 4, RED);
-para(LX, 254, "KYIV SAYS MOSCOW IS COMPLETING PREPARATIONS FOR A NEW MASS STRIKE ON ENERGY, LOGISTICS AND ESSENTIAL SERVICES IN THE COMING DAYS. OVERNIGHT, BALLISTIC MISSILES AND 113 DRONES HIT SEVEN REGIONS; THREE PEOPLE WERE KILLED AND CREWS ARE RESTORING POWER IN SIX REGIONS AS WINTER CLOSES IN.", LW, 2, INK, 19);
+para(LX, 254, "KYIV SAYS MOSCOW IS COMPLETING PREPARATIONS FOR A NEW MASS STRIKE ON ENERGY, LOGISTICS AND ESSENTIAL SERVICES IN THE COMING DAYS. OVERNIGHT, BALLISTIC MISSILES AND 113 DRONES HIT SEVEN REGIONS; TWO PEOPLE WERE KILLED AND CREWS ARE RESTORING POWER IN SIX REGIONS AS WINTER CLOSES IN.", LW, 2, INK, 19);
 rect(LX, 338, LW, 2, LINE);
 
 // grid stories
@@ -316,8 +316,8 @@ const mkts: Mkt[] = [
   { name: "DOW", val: "50,183", chg: "+0.33%", up: true },
   { name: "S&P 500", val: "7,183", chg: "-0.25%", up: false },
   { name: "NASDAQ", val: "23,586", chg: "-0.62%", up: false },
-  { name: "BRENT", val: "$96.57", chg: "+2.07%", up: true },
-  { name: "GOLD", val: "$3,567", chg: "-0.39%", up: false },
+  { name: "BRENT", val: "$94.61", chg: "+3.5%", up: true },
+  { name: "GOLD", val: "$3,535", chg: "-0.7%", up: false },
 ];
 mkts.forEach((m, i) => {
   const x = 32 + i * 193;
