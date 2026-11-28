@@ -1,11 +1,16 @@
-// THE WORLD TODAY — Friday 27 November 2026
+// THE WORLD TODAY — Friday 27 November 2026 (FULL-DAY REFRESH)
 // A one-day world news image, drawn fresh with a stdlib PNG encoder.
 // Node 22, no dependencies, no network. Deterministic: same bytes every run.
+// Rebuilt Saturday evening with the full Friday: Friday market closes,
+// the postponed Macy's parade, Black Friday sales, the Steelers' win
+// without Rodgers, and Friday's Gulf and Gaza developments.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 
 const W = 1024;
 const H = 1024;
+
+type C = [number, number, number];
 
 // ---------- palette ----------
 const PAPER: C = [246, 241, 231];
@@ -15,17 +20,17 @@ const GOLD: C = [232, 184, 75];
 const RED: C = [185, 28, 28];
 const BLUE: C = [29, 78, 216];
 const GREEN: C = [21, 128, 61];
-const AMBER: C = [180, 83, 9];
 const PURPLE: C = [109, 40, 217];
 const TEAL: C = [13, 116, 128];
 const GREY: C = [96, 92, 84];
 const LINE: C = [205, 196, 176];
 const WHITE: C = [255, 255, 255];
-
-type C = [number, number, number];
+const UP: C = [74, 222, 128];
+const DOWN: C = [248, 113, 113];
+const STRIP_DIV: C = [42, 74, 107];
 
 // ---------- 5x7 bitmap font, drawn from scratch ----------
-// Each glyph: 7 rows of 5 cells, "#" = pixel on.
+// Each glyph: 7 rows of 5 cells, "1" = pixel on.
 const FONT: Record<string, string[]> = {
   A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
   B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
@@ -101,6 +106,9 @@ function px(x: number, y: number, c: C): void {
 function rect(x: number, y: number, w: number, h: number, c: C): void {
   for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) px(i, j, c);
 }
+function hline(x: number, y: number, w: number, c: C): void {
+  rect(x, y, w, 2, c);
+}
 function line(x0: number, y0: number, x1: number, y1: number, c: C): void {
   const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0);
   const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
@@ -161,6 +169,9 @@ function drawText(x: number, y: number, s: string, sc: number, c: C): void {
     cx += 6 * sc;
   }
 }
+function drawCentred(y: number, s: string, sc: number, c: C): void {
+  drawText((W - textW(s, sc)) / 2, y, s, sc, c);
+}
 function wrap(s: string, maxW: number, sc: number): string[] {
   const words = s.split(" ");
   const lines: string[] = [];
@@ -181,22 +192,23 @@ function para(x: number, y: number, s: string, maxW: number, sc: number, c: C, l
 }
 
 // ---------- icons (44x44 boxes, drawn from primitives) ----------
-function iconBolt(x: number, y: number): void {
-  fillTri(x + 26, y + 2, x + 12, y + 24, x + 22, y + 24, GOLD);
-  fillTri(x + 22, y + 20, x + 32, y + 20, x + 16, y + 42, GOLD);
-}
 function iconFlame(x: number, y: number): void {
   fillCircle(x + 22, y + 26, 12, RED);
   fillTri(x + 22, y + 2, x + 10, y + 26, x + 34, y + 26, RED);
   fillCircle(x + 22, y + 30, 6, GOLD);
 }
-function iconPlane(x: number, y: number): void {
-  line(x + 4, y + 24, x + 40, y + 18, BLUE);
-  line(x + 4, y + 25, x + 40, y + 19, BLUE);
-  line(x + 4, y + 26, x + 40, y + 20, BLUE);
-  fillTri(x + 16, y + 10, x + 22, y + 22, x + 26, y + 22, BLUE);
-  fillTri(x + 20, y + 30, x + 26, y + 22, x + 30, y + 22, BLUE);
-  fillTri(x + 36, y + 14, x + 42, y + 18, x + 36, y + 22, BLUE);
+function iconStorm(x: number, y: number): void {
+  // Rain cloud: three merged discs, flat base, three slanted rain drops.
+  fillCircle(x + 15, y + 17, 10, BLUE);
+  fillCircle(x + 27, y + 13, 12, BLUE);
+  fillCircle(x + 35, y + 21, 8, BLUE);
+  rect(x + 5, y + 19, 34, 8, BLUE);
+  line(x + 12, y + 33, x + 10, y + 41, BLUE);
+  line(x + 12, y + 34, x + 10, y + 42, BLUE);
+  line(x + 22, y + 33, x + 20, y + 41, BLUE);
+  line(x + 22, y + 34, x + 20, y + 42, BLUE);
+  line(x + 32, y + 33, x + 30, y + 41, BLUE);
+  line(x + 32, y + 34, x + 30, y + 42, BLUE);
 }
 function iconShield(x: number, y: number): void {
   fillTri(x + 22, y + 2, x + 6, y + 10, x + 6, y + 26, NAVY);
@@ -210,15 +222,6 @@ function iconShip(x: number, y: number): void {
   fillTri(x + 24, y + 8, x + 24, y + 26, x + 36, y + 26, TEAL);
   fillTri(x + 6, y + 28, x + 38, y + 28, x + 32, y + 40, TEAL);
   fillTri(x + 6, y + 28, x + 32, y + 40, x + 12, y + 40, TEAL);
-}
-function iconBall(x: number, y: number): void {
-  fillCircle(x + 22, y + 22, 19, [139, 92, 46]);
-  fillCircle(x + 22, y + 22, 7, WHITE);
-  line(x + 22, y + 3, x + 22, y + 15, WHITE);
-  line(x + 4, y + 16, x + 15, y + 20, WHITE);
-  line(x + 40, y + 16, x + 29, y + 20, WHITE);
-  line(x + 10, y + 36, x + 17, y + 27, WHITE);
-  line(x + 34, y + 36, x + 27, y + 27, WHITE);
 }
 
 // ---------- PNG encoder (stdlib only, deterministic) ----------
@@ -259,40 +262,41 @@ function encodePNG(): Buffer {
 }
 
 // ---------- layout ----------
+const MX = 30;                 // page margin
+const LW = W - 2 * MX;         // full-width text column
 rect(0, 0, W, H, PAPER);
 
-// header
+// header — navy masthead with globe mark
 rect(0, 0, W, 150, NAVY);
 circle(78, 75, 44, GOLD);
 line(78, 31, 78, 119, GOLD);
 line(34, 75, 122, 75, GOLD);
 circle(78, 75, 26, GOLD);
-drawText((W - textW("THE WORLD TODAY", 5)) / 2, 30, "THE WORLD TODAY", 5, WHITE);
-drawText((W - textW("FRIDAY 27 NOVEMBER 2026", 3)) / 2, 96, "FRIDAY 27 NOVEMBER 2026", 3, GOLD);
+drawCentred(30, "THE WORLD TODAY", 5, WHITE);
+drawCentred(96, "FRIDAY 27 NOVEMBER 2026", 3, GOLD);
 rect(180, 138, W - 360, 3, GOLD);
 
-// lead story — Ukraine
-const LX = 30, LW = W - 60;
-rect(LX, 168, 74, 28, RED);
-drawText(LX + 13, 175, "WAR", 2, WHITE);
-drawText(LX, 206, "ZELENSKYY WARNS OF NEW MASS RUSSIAN STRIKE", 3, INK);
-rect(LX, 240, 120, 4, RED);
-para(LX, 254, "KYIV SAYS MOSCOW IS COMPLETING PREPARATIONS FOR A NEW MASS STRIKE ON ENERGY, LOGISTICS AND ESSENTIAL SERVICES IN THE COMING DAYS. OVERNIGHT, BALLISTIC MISSILES AND 113 DRONES HIT SEVEN REGIONS; TWO PEOPLE WERE KILLED AND CREWS ARE RESTORING POWER IN SIX REGIONS AS WINTER CLOSES IN.", LW, 2, INK, 19);
-rect(LX, 338, LW, 2, LINE);
+// lead story — Ukraine: the warned-of mass strike is now the Friday news
+rect(MX, 168, 74, 28, RED);
+drawText(MX + 13, 175, "WAR", 2, WHITE);
+drawText(MX, 206, "ZELENSKYY WARNS OF NEW MASS RUSSIAN STRIKE", 3, INK);
+rect(MX, 240, 120, 4, RED);
+para(MX, 254, "KYIV SAYS MOSCOW IS FINALISING PREPARATIONS FOR A NEW MASS STRIKE ON ENERGY, LOGISTICS AND ESSENTIAL SERVICES IN THE COMING DAYS. OVERNIGHT, 155 DRONES HIT 27 SITES; A WOMAN WAS KILLED IN IZIUM AND NINE PEOPLE WERE HURT. TRUMP, WHO CALLED PUTIN 'MY FRIEND', NOW URGES HIM TO PULL BACK.", LW, 2, INK, 19);
+hline(MX, 338, LW, LINE);
 
-// grid stories
+// grid stories — two rows, two columns
 interface Story { tag: string; color: C; icon: (x: number, y: number) => void; head: string; body: string; }
 const stories: Story[] = [
-  { tag: "MIDDLE EAST", color: RED, icon: iconFlame, head: "HOUTHI STRIKE HITS SAUDI REFINERY",
-    body: "AN ATTACK ON THE JAZAN REFINERY KILLS ONE AND HALTS OPERATIONS. ISRAELI STRIKES KILL 10 IN GAZA, AND IRANIAN DRONES KILL TWO ITALIANS IN KUWAIT." },
-  { tag: "USA", color: BLUE, icon: iconPlane, head: "THANKSGIVING STORM DISRUPTS FLIGHTS",
-    body: "56-MPH GUSTS AT NEW YORK'S LAGUARDIA DISRUPT EAST COAST FLIGHTS AND DELAY THE MACY'S PARADE AS MILLIONS TRAVEL FOR THE HOLIDAY." },
-  { tag: "UNITED KINGDOM", color: NAVY, icon: iconShield, head: "BRITAIN CALLS UP 100,000 RESERVISTS",
-    body: "RESERVISTS ARE TOLD TO UPDATE THEIR DETAILS AND JOIN DEFENCE DRILLS. A MAN IS CONVICTED OF THE ATTEMPTED MURDER OF 14 PEOPLE IN A TRAIN ATTACK." },
-  { tag: "TRADE", color: TEAL, icon: iconShip, head: "VIETNAM RACES TO SEAL US TRADE DEAL",
-    body: "HANOI SEEKS TO FINISH A DEAL WITH WASHINGTON AS PROPOSED TARIFFS OF UP TO 35% THREATEN CLOTHING AND FOOTWEAR EXPORTS." },
+  { tag: "MIDDLE EAST", color: RED, icon: iconFlame, head: "GULF ON EDGE",
+    body: "HOUTHI STRIKE KILLS ONE AT SAUDI JAZAN REFINERY. IRANIAN DRONES KILL TWO ITALIANS IN KUWAIT. ISRAELI STRIKE KILLS TWO MSF STAFF IN GAZA." },
+  { tag: "USA", color: BLUE, icon: iconStorm, head: "PARADE POSTPONED",
+    body: "THE 100TH MACY'S PARADE MOVES TO SATURDAY, A FIRST, AS A NOR'EASTER BRINGS 66-MPH GUSTS AT LAGUARDIA AND A RECORD 2.18 INCHES OF RAIN. PHILLY'S PARADE IS CANCELLED." },
+  { tag: "UNITED KINGDOM", color: NAVY, icon: iconShield, head: "BRITAIN'S RESERVE LETTERS",
+    body: "THE MOD WRITES TO 100,000 STRATEGIC RESERVISTS, A FIRST SINCE THE COLD WAR, TO UPDATE DETAILS. NO CALL-UP IS ORDERED. HUNTINGDON TRAIN ATTACKER CONVICTED OF 14 ATTEMPTED MURDERS." },
+  { tag: "TRADE", color: TEAL, icon: iconShip, head: "VIETNAM DEAL NEARLY DONE",
+    body: "HANOI SAYS US RECIPROCAL TRADE TALKS ARE BASICALLY CONCLUDED AND THE TARIFF WILL BE WELL BELOW THE 35% WASHINGTON PROPOSED. THE RATE COULD FALL TO 20% WITH A DEAL." },
 ];
-const CW = 472, GX = [30, 522], GY = [356, 548];
+const CW = 472, GX = [MX, 522], GY = [356, 548];
 stories.forEach((s, i) => {
   const x = GX[i % 2], y = GY[Math.floor(i / 2)];
   s.icon(x, y);
@@ -300,35 +304,38 @@ stories.forEach((s, i) => {
   const hy = para(x, y + 48, s.head, CW, 3, INK, 28);
   para(x, hy + 8, s.body, CW, 2, INK, 18);
 });
-rect(LX, 726, LW, 2, LINE);
+hline(MX, 730, LW, LINE);
 
-// sport band
-rect(LX, 742, 92, 28, PURPLE);
-drawText(LX + 12, 749, "SPORT", 2, WHITE);
-drawText(LX + 108, 748, "STEELERS RELEASE AARON RODGERS", 3, INK);
-para(LX, 784, "PITTSBURGH CUTS ITS QUARTERBACK AFTER 10 STARTS THIS SEASON; MASON RUDOLPH WILL START AGAINST DENVER.", LW, 2, INK, 18);
+// sport band — Steelers win the Black Friday game without Rodgers
+rect(MX, 742, 92, 28, PURPLE);
+drawText(MX + 12, 749, "SPORT", 2, WHITE);
+drawText(MX + 108, 748, "STEELERS WIN 27-5 WITHOUT RODGERS", 3, INK);
+para(MX, 784, "PITTSBURGH BEATS DENVER 27-5 ON TWO DEFENSIVE SCORES DAYS AFTER CUTTING RODGERS. THANKSGIVING: BEARS 39-35, EAGLES 39-38, BILLS 13-10, ALL IN THE FINAL SECONDS.", LW, 2, INK, 18);
 
-// markets strip
+// markets strip — FRIDAY closes (half-day session), six columns incl. silver
 rect(0, 826, W, 148, NAVY);
-drawText((W - textW("MARKETS - WEDNESDAY CLOSES - US MARKETS SHUT THURSDAY FOR THANKSGIVING", 2)) / 2, 840, "MARKETS - WEDNESDAY CLOSES - US MARKETS SHUT THURSDAY FOR THANKSGIVING", 2, GOLD);
+drawCentred(840, "MARKETS - FRIDAY CLOSES, HALF-DAY SESSION - BEST WEEK SINCE 2022", 2, GOLD);
 interface Mkt { name: string; val: string; chg: string; up: boolean; }
 const mkts: Mkt[] = [
-  { name: "DOW", val: "50,183", chg: "+0.33%", up: true },
-  { name: "S&P 500", val: "7,183", chg: "-0.25%", up: false },
-  { name: "NASDAQ", val: "23,586", chg: "-0.62%", up: false },
-  { name: "BRENT", val: "$94.61", chg: "+3.5%", up: true },
-  { name: "GOLD", val: "$3,535", chg: "-0.7%", up: false },
+  { name: "DOW", val: "50,775", chg: "+1.2%", up: true },
+  { name: "S&P 500", val: "7,297", chg: "+1.6%", up: true },
+  { name: "NASDAQ", val: "24,130", chg: "+2.3%", up: true },
+  { name: "BRENT", val: "$95.44", chg: "-1.2%", up: false },
+  { name: "GOLD", val: "$3,640", chg: "+2.9%", up: true },
+  { name: "SILVER", val: "$43.17", chg: "+7.8%", up: true },
 ];
+const COLW = 160;
 mkts.forEach((m, i) => {
-  const x = 32 + i * 193;
+  const x = 32 + i * COLW;
   drawText(x, 872, m.name, 2, WHITE);
   drawText(x, 898, m.val, 3, WHITE);
-  drawText(x, 930, m.chg, 2, m.up ? [74, 222, 128] : [248, 113, 113]);
-  if (i < 4) rect(x + 178, 872, 2, 72, [42, 74, 107]);
+  drawText(x, 930, m.chg, 2, m.up ? UP : DOWN);
+  if (i < mkts.length - 1) rect(x + COLW - 12, 872, 2, 72, STRIP_DIV);
 });
 
-// footer
-drawText((W - textW("ALL FIGURES VERIFIED AGAINST LIVE REPORTS - 27 NOV 2026", 1)) / 2, 988, "ALL FIGURES VERIFIED AGAINST LIVE REPORTS - 27 NOV 2026", 1, GREY);
+// footer — verification line plus the day's other big numbers
+drawCentred(988, "ALL FIGURES VERIFIED AGAINST LIVE REPORTS - 27 NOV 2026", 1, GREY);
+drawCentred(1004, "BLACK FRIDAY ONLINE SALES HEAD FOR $13BN (ADOBE) - OPENAI COUNTERSUES APPLE", 1, GREY);
 
 // ---------- write ----------
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "out";
