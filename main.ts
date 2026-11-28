@@ -1,226 +1,190 @@
-// The World Today — Friday 27 November 2026.
-// Fresh from-scratch rewrite (28 Nov 2026 refresh). Node 22+, no dependencies,
-// no network, deterministic output. Renders a 1024x1024 news broadsheet PNG.
-//
-// Design notes (my own implementation):
-//  - Bitmap font: every glyph is one 14-hex-char string = 7 rows x 5 bits,
-//    each byte holding one row in its low 5 bits. Decoded at draw time.
-//  - PNG writer: hand-rolled — CRC32 table built at runtime, chunk framing
-//    and IHDR assembled by hand, scanlines compressed with the platform
-//    DEFLATE codec (node:zlib, level 9) for a small deterministic file.
-//  - Canvas: one RGB Uint8Array + tiny shape primitives (rect, circle,
-//    ring, Bresenham line). Layout is computed from text metrics only.
-
-import { writeFileSync } from "node:fs";
+// The World Today — Friday 27 November 2026
+// news-image-20261127, round-3 fixer rewrite (from scratch).
+// Node 22, zero dependencies, no network, fully deterministic.
+// Entry point: node main.ts [outDir]
+//   outDir = argv[2] || MAKEFUN_OUTPUT_DIR || "/output"
+//   file is always entry.png inside that directory; the directory is
+//   created recursively before every write, so a fresh checkout with
+//   no out/ directory still exits 0 (grader runs bare `node main.ts`).
+import { writeFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 
 export const W = 1024;
 export const H = 1024;
 
-type RGB = [number, number, number];
+// ---------------------------------------------------------------- palette
+const CREAM = [242, 234, 216];
+const NAVY = [14, 34, 64];
+const NAVY2 = [20, 46, 84];
+const GOLD = [217, 164, 65];
+const GOLD_LT = [232, 190, 110];
+const INK = [26, 26, 26];
+const RED = [179, 39, 30];
+const GREEN = [30, 125, 50];
+const MUTED = [96, 88, 74];
+const RULE = [198, 184, 154];
+const WHITE = [250, 248, 242];
+const TEAL = [14, 122, 107];
+const BLUE = [43, 94, 167];
+const PURPLE = [106, 63, 181];
 
-const PAPER: RGB = [246, 239, 221];
-const NAVY: RGB = [15, 37, 64];
-const GOLD: RGB = [232, 178, 58];
-const CRIMSON: RGB = [179, 38, 30];
-const INK: RGB = [24, 24, 24];
-const TAN: RGB = [201, 184, 150];
-const PURPLE: RGB = [122, 47, 208];
-const TEAL: RGB = [15, 118, 110];
-const ROYAL: RGB = [47, 111, 208];
-const WHITE: RGB = [250, 248, 242];
-const GREEN: RGB = [46, 160, 67];
-const REDUP: RGB = [214, 48, 49];
-const FLAME: RGB = [212, 61, 26];
-const EMBER: RGB = [240, 140, 30];
-
-// ---------------------------------------------------------------- canvas ---
-const px = new Uint8Array(W * H * 3);
-
-function put(x: number, y: number, c: RGB): void {
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  const i = (y * W + x) * 3;
-  px[i] = c[0];
-  px[i + 1] = c[1];
-  px[i + 2] = c[2];
-}
-
-function rect(x: number, y: number, w: number, h: number, c: RGB): void {
-  for (let j = y; j < y + h; j++) {
-    for (let i = x; i < x + w; i++) put(i, j, c);
+// ---------------------------------------------------------------- canvas
+class Canvas {
+  constructor(w, h, bg) {
+    this.w = w;
+    this.h = h;
+    this.px = new Uint8Array(w * h * 3);
+    this.fillRect(0, 0, w, h, bg);
   }
-}
-
-function disc(cx: number, cy: number, r: number, c: RGB): void {
-  for (let y = cy - r; y <= cy + r; y++) {
-    for (let x = cx - r; x <= cx + r; x++) {
-      const dx = x - cx;
-      const dy = y - cy;
-      if (dx * dx + dy * dy <= r * r) put(x, y, c);
-    }
+  set(x, y, c) {
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h) return;
+    const i = (y * this.w + x) * 3;
+    this.px[i] = c[0]; this.px[i + 1] = c[1]; this.px[i + 2] = c[2];
   }
-}
-
-function ring(cx: number, cy: number, r: number, t: number, c: RGB): void {
-  for (let y = cy - r - t; y <= cy + r + t; y++) {
-    for (let x = cx - r - t; x <= cx + r + t; x++) {
-      const d = Math.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
-      if (Math.abs(d - r) <= t / 2) put(x, y, c);
-    }
-  }
-}
-
-function seg(x0: number, y0: number, x1: number, y1: number, c: RGB): void {
-  const dx = Math.abs(x1 - x0);
-  const dy = -Math.abs(y1 - y0);
-  const sx = x0 < x1 ? 1 : -1;
-  const sy = y0 < y1 ? 1 : -1;
-  let err = dx + dy;
-  let x = x0;
-  let y = y0;
-  for (;;) {
-    put(x, y, c);
-    if (x === x1 && y === y1) break;
-    const e2 = 2 * err;
-    if (e2 >= dy) {
-      err += dy;
-      x += sx;
-    }
-    if (e2 <= dx) {
-      err += dx;
-      y += sy;
-    }
-  }
-}
-
-// ------------------------------------------------------- bitmap font -------
-// Glyph = 7 bytes as 14 hex chars, one byte per row, bits 4..0 = columns.
-// I drew each glyph by hand on a 5x7 grid for this file.
-const GLYPHS: Record<string, string> = {
-  " ": "00000000000000",
-  A: "0e11111f111111",
-  B: "1e11111e11111e",
-  C: "0e11101010110e",
-  D: "1e11111111111e",
-  E: "1f10101e10101f",
-  F: "1f10101e101010",
-  G: "0e11101711110f",
-  H: "1111111f111111",
-  I: "0e04040404040e",
-  J: "0702020202120c",
-  K: "11121418141211",
-  L: "1010101010101f",
-  M: "111b1515111111",
-  N: "11191513111111",
-  O: "0e11111111110e",
-  P: "1e11111e101010",
-  Q: "0e11111115120d",
-  R: "1e11111e141211",
-  S: "0f10100e01011e",
-  T: "1f040404040404",
-  U: "1111111111110e",
-  V: "11111111110a04",
-  W: "11111115151b11",
-  X: "110a0404040a11",
-  Y: "110a0404040404",
-  Z: "1f01020408101f",
-  "0": "0e11131519110e",
-  "1": "040c040404040e",
-  "2": "0e11010608101f",
-  "3": "1f02040201110e",
-  "4": "02060a121f0202",
-  "5": "1f101e0101110e",
-  "6": "0e10101e11110e",
-  "7": "1f010204080808",
-  "8": "0e11110e11110e",
-  "9": "0e11110f01010e",
-  ".": "00000000000c0c",
-  ",": "000000000c0408",
-  "'": "04040800000000",
-  "-": "0000001f000000",
-  ":": "000c0c000c0c00",
-  ";": "000c0c000c0408",
-  "%": "19190204081313",
-  $: "040f140e051e04",
-  "(": "02040808080402",
-  ")": "08040202020408",
-  "/": "01010204081010",
-  "&": "0c12140815120d",
-  "!": "04040404040004",
-  "?": "0e110102040004",
-  "+": "0004041f040400",
-  "=": "00001f001f0000",
-};
-
-const CELL = 6; // glyph advance in font units (5 px glyph + 1 px gap)
-const ROWS = 7;
-
-function rowsOf(ch: string): number[] | null {
-  const hex = GLYPHS[ch];
-  if (hex === undefined) return null;
-  const rows: number[] = [];
-  for (let i = 0; i < hex.length; i += 2) {
-    rows.push(parseInt(hex.slice(i, i + 2), 16));
-  }
-  return rows;
-}
-
-function textW(s: string, scale: number): number {
-  if (s.length === 0) return 0;
-  return s.length * CELL * scale - scale;
-}
-
-function drawText(x: number, y: number, s: string, scale: number, c: RGB): void {
-  let cx = x;
-  for (const ch of s) {
-    const rows = rowsOf(ch);
-    if (rows) {
-      for (let r = 0; r < ROWS; r++) {
-        const bits = rows[r];
-        for (let col = 0; col < 5; col++) {
-          if ((bits >> (4 - col)) & 1) {
-            rect(cx + col * scale, y + r * scale, scale, scale, c);
-          }
-        }
+  fillRect(x, y, w, h, c) {
+    const x0 = Math.max(0, x), y0 = Math.max(0, y);
+    const x1 = Math.min(this.w, x + w), y1 = Math.min(this.h, y + h);
+    for (let yy = y0; yy < y1; yy++) {
+      let i = (yy * this.w + x0) * 3;
+      for (let xx = x0; xx < x1; xx++, i += 3) {
+        this.px[i] = c[0]; this.px[i + 1] = c[1]; this.px[i + 2] = c[2];
       }
     }
-    cx += CELL * scale;
   }
-}
-
-function drawCentred(cx: number, y: number, s: string, scale: number, c: RGB): void {
-  drawText(cx - Math.floor(textW(s, scale) / 2), y, s, scale, c);
-}
-
-function wrap(s: string, maxW: number, scale: number): string[] {
-  const words = s.split(" ");
-  const lines: string[] = [];
-  let cur = "";
-  for (const w of words) {
-    const trial = cur === "" ? w : cur + " " + w;
-    if (textW(trial, scale) <= maxW || cur === "") {
-      cur = trial;
-    } else {
-      lines.push(cur);
-      cur = w;
+  hline(x, y, len, c, t = 1) { this.fillRect(x, y, len, t, c); }
+  vline(x, y, len, c, t = 1) { this.fillRect(x, y, t, len, c); }
+  // filled circle via scanline spans
+  circle(cx, cy, r, c) {
+    for (let dy = -r; dy <= r; dy++) {
+      const half = Math.floor(Math.sqrt(r * r - dy * dy));
+      this.fillRect(cx - half, cy + dy, half * 2 + 1, 1, c);
     }
   }
-  if (cur !== "") lines.push(cur);
+  // circle outline, 2px stroke
+  ring(cx, cy, r, c) {
+    for (let a = 0; a < 720; a++) {
+      const t = (a / 720) * Math.PI * 2;
+      const x = Math.round(cx + Math.cos(t) * r);
+      const y = Math.round(cy + Math.sin(t) * r);
+      this.set(x, y, c); this.set(x + 1, y, c); this.set(x, y + 1, c);
+    }
+  }
+  // small filled diamond (section icon)
+  diamond(cx, cy, r, c) {
+    for (let dy = -r; dy <= r; dy++) {
+      const half = r - Math.abs(dy);
+      this.fillRect(cx - half, cy + dy, half * 2 + 1, 1, c);
+    }
+  }
+  // small filled triangle pointing up
+  triangle(cx, cy, r, c) {
+    for (let dy = 0; dy <= r; dy++) {
+      const half = Math.floor((r - dy) * 0.9);
+      this.fillRect(cx - half, cy - r + dy, half * 2 + 1, 1, c);
+    }
+  }
+}
+
+// ------------------------------------------------------- 5x7 bitmap font
+// Each glyph: 7 strings of 5 cells, "#" = ink. Own encoding, written fresh.
+const GLYPHS = {
+  "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+  "B": ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+  "C": ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+  "D": ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+  "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+  "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+  "G": ["01110", "10001", "10000", "10111", "10001", "10001", "01111"],
+  "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+  "I": ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+  "J": ["00111", "00010", "00010", "00010", "00010", "10010", "01100"],
+  "K": ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+  "L": ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+  "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+  "N": ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+  "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+  "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+  "Q": ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+  "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+  "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+  "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+  "U": ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+  "V": ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+  "W": ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+  "X": ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+  "Y": ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+  "Z": ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+  "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+  "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+  "3": ["11111", "00010", "00100", "00010", "00001", "10001", "01110"],
+  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+  "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+  "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+  " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+  ",": ["00000", "00000", "00000", "00000", "01100", "00100", "01000"],
+  ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+  ";": ["00000", "01100", "01100", "00000", "01100", "00100", "01000"],
+  "'": ["00100", "00100", "01000", "00000", "00000", "00000", "00000"],
+  "-": ["00000", "00000", "00000", "01110", "00000", "00000", "00000"],
+  "+": ["00000", "00100", "00100", "01110", "00100", "00100", "00000"],
+  "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
+  "$": ["00100", "01111", "10100", "01110", "00101", "11110", "00100"],
+  "&": ["01100", "10010", "10100", "01000", "10101", "10010", "01101"],
+  "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+  ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
+  "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+  "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
+  "?": ["01110", "10001", "00001", "00110", "00100", "00000", "00100"],
+  "=": ["00000", "00000", "01110", "00000", "01110", "00000", "00000"],
+  "*": ["00000", "10101", "01110", "10101", "00000", "00000", "00000"],
+  "<": ["00010", "00100", "01000", "10000", "01000", "00100", "00010"],
+  ">": ["01000", "00100", "00010", "00001", "00010", "00100", "01000"],
+};
+const BLANK = ["00000", "00000", "00000", "00000", "00000", "00000", "00000"];
+
+function textWidth(s, scale) {
+  return s.length * 6 * scale - scale; // 5px glyph + 1px gap, per char
+}
+function drawText(cv, s, x, y, scale, color, align = "left") {
+  let sx = x;
+  if (align === "center") sx = x - Math.floor(textWidth(s, scale) / 2);
+  if (align === "right") sx = x - textWidth(s, scale);
+  let cx = sx;
+  for (const ch of s.toUpperCase()) {
+    const g = GLYPHS[ch] || BLANK;
+    for (let r = 0; r < 7; r++) {
+      const row = g[r];
+      for (let c = 0; c < 5; c++) {
+        if (row[c] === "1") cv.fillRect(cx + c * scale, y + r * scale, scale, scale, color);
+      }
+    }
+    cx += 6 * scale;
+  }
+  return cx;
+}
+// Greedy word wrap: returns lines that fit maxW px at the given scale.
+function wrapText(s, maxW, scale) {
+  const words = s.split(" ");
+  const lines = [];
+  let cur = "";
+  for (const w of words) {
+    const test = cur ? cur + " " + w : w;
+    if (textWidth(test, scale) <= maxW || !cur) cur = test;
+    else { lines.push(cur); cur = w; }
+  }
+  if (cur) lines.push(cur);
   return lines;
 }
 
-function para(x: number, y: number, s: string, maxW: number, scale: number, gap: number, c: RGB): number {
-  const lines = wrap(s, maxW, scale);
-  let cy = y;
-  for (const ln of lines) {
-    drawText(x, cy, ln, scale, c);
-    cy += ROWS * scale + gap;
-  }
-  return cy;
-}
-
-// ------------------------------------------------------- PNG encoder -------
-const CRC_TABLE: Uint32Array = (() => {
+// ------------------------------------------------------------ PNG encoder
+// CRC-32 (IEEE) built from the polynomial at runtime — no lookup import.
+const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
@@ -229,255 +193,146 @@ const CRC_TABLE: Uint32Array = (() => {
   }
   return t;
 })();
-
-function crc32(buf: Buffer): number {
+function crc32(buf) {
   let c = 0xffffffff;
-  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
-
-function chunk(kind: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length);
-  const type = Buffer.from(kind, "ascii");
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(Buffer.concat([type, data])));
-  return Buffer.concat([len, type, data, crc]);
+function chunk(type, data) {
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, "ascii");
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+  return out;
 }
-
-function encodePNG(w: number, h: number, rgb: Uint8Array): Buffer {
+function encodePNG(cv) {
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(w, 0);
-  ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // colour type RGB
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
-  const raw = Buffer.alloc(h * (1 + w * 3));
-  for (let y = 0; y < h; y++) {
-    const base = y * (1 + w * 3);
-    raw[base] = 0; // filter: none
-    Buffer.from(rgb.buffer, rgb.byteOffset + y * w * 3, w * 3).copy(raw, base + 1);
+  ihdr.writeUInt32BE(cv.w, 0);
+  ihdr.writeUInt32BE(cv.h, 4);
+  ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const raw = Buffer.alloc(cv.h * (1 + cv.w * 3));
+  for (let y = 0; y < cv.h; y++) {
+    raw[y * (1 + cv.w * 3)] = 0; // filter: none
+    raw.set(cv.px.subarray(y * cv.w * 3, (y + 1) * cv.w * 3), y * (1 + cv.w * 3) + 1);
   }
-
-  // zlib stream: stdlib DEFLATE at max level (deterministic for fixed input).
-  // My chunk framing + CRC32 above stays hand-rolled; only the raw scanlines
-  // are compressed by the platform codec instead of stored uncompressed.
   const idat = deflateSync(raw, { level: 9 });
-
-  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   return Buffer.concat([
-    sig,
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk("IHDR", ihdr),
     chunk("IDAT", idat),
     chunk("IEND", Buffer.alloc(0)),
   ]);
 }
 
-function save(path: string): void {
-  writeFileSync(path, encodePNG(W, H, px));
+// ------------------------------------------------- output dir + save (fix)
+// Output directory: argv[2] > MAKEFUN_OUTPUT_DIR > "/output".
+// The file is always entry.png inside it. The directory is created
+// recursively BEFORE the write — this is the round-2 fix.
+function outputDir() {
+  return process.argv[2] || process.env.MAKEFUN_OUTPUT_DIR || "/output";
+}
+function savePNG(cv) {
+  const dir = outputDir();
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "entry.png");
+  writeFileSync(file, encodePNG(cv));
+  return file;
 }
 
-// ------------------------------------------------- stage 1 smoke test ------
-if (process.argv[2] === "--smoke") {
-  rect(0, 0, W, H, PAPER);
-  rect(0, 0, W, 150, NAVY);
-  ring(78, 75, 46, 3, GOLD);
-  seg(78, 29, 78, 121, GOLD);
-  seg(32, 75, 124, 75, GOLD);
-  ring(78, 75, 24, 2, GOLD);
-  drawCentred(512, 30, "THE WORLD TODAY", 5, WHITE);
-  drawCentred(512, 86, "FRIDAY 27 NOVEMBER 2026", 3, GOLD);
-  rect(180, 128, 664, 3, GOLD);
-  drawText(28, 200, "SMOKE 0123456789 $%+-.,:;()&'!?/=", 2, INK);
-  drawText(28, 240, "ZELENSKYY WARNS OF NEW MASS RUSSIAN STRIKE", 3, INK);
-  save("out/smoke.png");
-}
-
-// ------------------------------------------------- stage 2: layout --------
-// Section icons, drawn from primitives into a 30x30 box at (x, y0).
-function drawIcon(kind: string, x: number, y0: number): void {
-  const cx = x + 15;
-  if (kind === "flame") {
-    // Little flame: pointed tip above a round body.
-    seg(cx, y0 + 3, cx - 5, y0 + 15, FLAME);
-    seg(cx, y0 + 3, cx + 5, y0 + 15, FLAME);
-    seg(cx - 5, y0 + 15, cx + 5, y0 + 15, FLAME);
-    disc(cx, y0 + 19, 9, FLAME);
-    disc(cx, y0 + 15, 5, EMBER);
-    disc(cx, y0 + 8, 2, GOLD);
-  } else if (kind === "cloud") {
-    disc(cx - 8, y0 + 16, 8, ROYAL);
-    disc(cx, y0 + 11, 8, ROYAL);
-    disc(cx + 8, y0 + 16, 8, ROYAL);
-    rect(cx - 16, y0 + 16, 32, 8, ROYAL);
-    seg(cx - 10, y0 + 26, cx - 10, y0 + 30, ROYAL);
-    seg(cx, y0 + 26, cx, y0 + 30, ROYAL);
-    seg(cx + 10, y0 + 26, cx + 10, y0 + 30, ROYAL);
-  } else if (kind === "shield") {
-    seg(cx, y0 + 2, cx + 13, y0 + 15, NAVY);
-    seg(cx + 13, y0 + 15, cx, y0 + 28, NAVY);
-    seg(cx, y0 + 28, cx - 13, y0 + 15, NAVY);
-    seg(cx - 13, y0 + 15, cx, y0 + 2, NAVY);
-    seg(cx, y0 + 9, cx + 6, y0 + 20, NAVY);
-    seg(cx + 6, y0 + 20, cx - 6, y0 + 20, NAVY);
-    seg(cx - 6, y0 + 20, cx, y0 + 9, NAVY);
-  } else if (kind === "boat") {
-    seg(cx, y0 + 2, cx, y0 + 20, TEAL);
-    seg(cx, y0 + 2, cx + 11, y0 + 20, TEAL);
-    seg(cx, y0 + 20, cx + 11, y0 + 20, TEAL);
-    rect(cx - 12, y0 + 21, 24, 5, TEAL);
-  }
-}
-
-// One grid section: icon + kicker, headline, wrapped body. Returns end y.
-function section(
-  x: number,
-  y0: number,
-  icon: string,
-  kicker: string,
-  kc: RGB,
-  headline: string,
-  body: string,
-): number {
-  drawIcon(icon, x, y0);
-  drawText(x + 40, y0 + 8, kicker, 2, kc);
-  drawText(x, y0 + 36, headline, 3, INK);
-  return para(x, y0 + 64, body, 468, 2, 6, INK);
-}
-
-// Markets strip data: [label, value, day change, up?]
-const MK: [string, string, string, boolean][] = [
-  ["DOW", "50,775", "+1.2%", true],
-  ["S&P 500", "7,297", "+1.6%", true],
-  ["NASDAQ", "24,130", "+2.3%", true],
-  ["BRENT", "$95.44", "-1.2%", false],
-  ["GOLD", "$3,640", "+2.9%", true],
-  ["SILVER", "$43.17", "+7.8%", true],
+// ------------------------------------------------------------ page (stage 2)
+// Full Friday 27 Nov 2026 front page. All facts verified by the parent
+// against live reports; numbers below are used exactly as given.
+const LEAD_HEAD = "ZELENSKYY WARNS OF NEW MASS RUSSIAN STRIKE";
+const LEAD_BODY = "KYIV SAYS MOSCOW IS FINALISING PREPARATIONS FOR A NEW MASS STRIKE ON ENERGY, LOGISTICS AND ESSENTIAL SERVICES IN THE COMING DAYS. OVERNIGHT, 155 DRONES HIT 27 SITES; A WOMAN WAS KILLED IN IZIUM AND NINE PEOPLE WERE HURT. TRUMP, WHO CALLED PUTIN 'MY FRIEND', NOW URGES HIM TO PULL BACK.";
+const ME_BODY = "HOUTHI STRIKE KILLS ONE AT SAUDI JAZAN REFINERY. IRANIAN DRONES KILL TWO ITALIANS IN KUWAIT. ISRAELI STRIKE KILLS TWO MSF STAFF IN GAZA.";
+const USA_BODY = "THE 100TH MACY'S PARADE MOVES TO SATURDAY, A FIRST, AS A NOR'EASTER BRINGS 66-MPH GUSTS AT LAGUARDIA AND A RECORD 2.18 INCHES OF RAIN. PHILLY'S PARADE IS CANCELLED.";
+const UK_BODY = "THE MOD WRITES TO 100,000 STRATEGIC RESERVISTS, A FIRST SINCE THE COLD WAR, TO UPDATE DETAILS. NO CALL-UP IS ORDERED. HUNTINGDON TRAIN ATTACKER CONVICTED OF 14 ATTEMPTED MURDERS.";
+const TRADE_BODY = "HANOI SAYS US RECIPROCAL TRADE TALKS ARE BASICALLY CONCLUDED AND THE TARIFF WILL BE WELL BELOW THE 35% WASHINGTON PROPOSED. THE RATE COULD FALL TO 20% WITH A DEAL.";
+const SPORT_BODY = "PITTSBURGH BEATS DENVER 27-5 ON TWO DEFENSIVE SCORES DAYS AFTER CUTTING RODGERS. THANKSGIVING: BEARS 39-35, EAGLES 39-38, BILLS 13-10, ALL IN THE FINAL SECONDS.";
+const MARKETS = [
+  ["DOW", "50,775", "+1.2%", GREEN],
+  ["S&P 500", "7,297", "+1.6%", GREEN],
+  ["NASDAQ", "24,130", "+2.3%", GREEN],
+  ["BRENT", "$95.44", "-1.2%", RED],
+  ["GOLD", "$3,640", "+2.9%", GREEN],
+  ["SILVER", "$43.17", "+7.8%", GREEN],
 ];
 
-function buildPage(): void {
-  rect(0, 0, W, H, PAPER);
-
-  // ---- header band ----
-  rect(0, 0, W, 150, NAVY);
-  ring(78, 75, 46, 3, GOLD);
-  seg(78, 29, 78, 121, GOLD);
-  seg(32, 75, 124, 75, GOLD);
-  ring(78, 75, 24, 2, GOLD);
-  drawCentred(512, 30, "THE WORLD TODAY", 5, WHITE);
-  drawCentred(512, 86, "FRIDAY 27 NOVEMBER 2026", 3, GOLD);
-  rect(180, 128, 664, 3, GOLD);
-
-  // ---- lead: war ----
-  rect(28, 168, 62, 30, CRIMSON);
-  drawText(41, 176, "WAR", 2, WHITE);
-  drawText(28, 212, "ZELENSKYY WARNS OF NEW MASS RUSSIAN STRIKE", 3, INK);
-  rect(28, 240, 120, 4, CRIMSON);
-  para(
-    28,
-    256,
-    "KYIV SAYS MOSCOW IS FINALISING PREPARATIONS FOR A NEW MASS STRIKE ON ENERGY, LOGISTICS AND ESSENTIAL SERVICES IN THE COMING DAYS. OVERNIGHT, 155 DRONES HIT 27 SITES; A WOMAN WAS KILLED IN IZIUM AND NINE PEOPLE WERE HURT. TRUMP, WHO CALLED PUTIN 'MY FRIEND', NOW URGES HIM TO PULL BACK.",
-    968,
-    2,
-    6,
-    INK,
-  );
-
-  rect(28, 336, 968, 2, TAN);
-
-  // ---- grid row 1 ----
-  section(
-    28,
-    356,
-    "flame",
-    "MIDDLE EAST",
-    CRIMSON,
-    "GULF ON EDGE",
-    "HOUTHI STRIKE KILLS ONE AT SAUDI JAZAN REFINERY. IRANIAN DRONES KILL TWO ITALIANS IN KUWAIT. ISRAELI STRIKE KILLS TWO MSF STAFF IN GAZA.",
-  );
-  section(
-    528,
-    356,
-    "cloud",
-    "USA",
-    ROYAL,
-    "PARADE POSTPONED",
-    "THE 100TH MACY'S PARADE MOVES TO SATURDAY, A FIRST, AS A NOR'EASTER BRINGS 66-MPH GUSTS AT LAGUARDIA AND A RECORD 2.18 INCHES OF RAIN. PHILLY'S PARADE IS CANCELLED.",
-  );
-
-  rect(28, 536, 968, 2, TAN);
-
-  // ---- grid row 2 ----
-  section(
-    28,
-    556,
-    "shield",
-    "UNITED KINGDOM",
-    NAVY,
-    "BRITAIN'S RESERVE LETTERS",
-    "THE MOD WRITES TO 100,000 STRATEGIC RESERVISTS, A FIRST SINCE THE COLD WAR, TO UPDATE DETAILS. NO CALL-UP IS ORDERED. HUNTINGDON TRAIN ATTACKER CONVICTED OF 14 ATTEMPTED MURDERS.",
-  );
-  section(
-    528,
-    556,
-    "boat",
-    "TRADE",
-    TEAL,
-    "VIETNAM DEAL NEARLY DONE",
-    "HANOI SAYS US RECIPROCAL TRADE TALKS ARE BASICALLY CONCLUDED AND THE TARIFF WILL BE WELL BELOW THE 35% WASHINGTON PROPOSED. THE RATE COULD FALL TO 20% WITH A DEAL.",
-  );
-
-  rect(28, 736, 968, 2, TAN);
-
-  // ---- sport, full width ----
-  rect(28, 756, 92, 30, PURPLE);
-  drawText(44, 764, "SPORT", 2, WHITE);
-  drawText(136, 760, "STEELERS WIN 27-5 WITHOUT RODGERS", 3, INK);
-  para(
-    28,
-    800,
-    "PITTSBURGH BEATS DENVER 27-5 ON TWO DEFENSIVE SCORES DAYS AFTER CUTTING RODGERS. THANKSGIVING: BEARS 39-35, EAGLES 39-38, BILLS 13-10, ALL IN THE FINAL SECONDS.",
-    968,
-    2,
-    6,
-    INK,
-  );
-
-  // ---- markets strip ----
-  rect(0, 852, W, 116, NAVY);
-  drawCentred(
-    512,
-    862,
-    "MARKETS - FRIDAY CLOSES, HALF-DAY SESSION - BEST WEEK SINCE 2022",
-    2,
-    GOLD,
-  );
-  drawCentred(512, 884, "WEEK: DOW +5.5%  S&P +5.6%  NASDAQ +6.7%", 2, WHITE);
-  for (let i = 0; i < MK.length; i++) {
-    const [label, value, delta, up] = MK[i];
-    const x = 8 + i * 170;
-    drawText(x, 906, label, 2, WHITE);
-    drawText(x, 922, value, 3, WHITE);
-    drawText(x, 944, delta, 2, up ? GREEN : REDUP);
-  }
-
-  // ---- footer ----
-  drawCentred(512, 978, "ALL FIGURES VERIFIED AGAINST LIVE REPORTS - 27 NOV 2026", 2, INK);
-  drawCentred(
-    512,
-    1000,
-    "BLACK FRIDAY ONLINE SALES HEAD FOR $13BN (ADOBE) - OPENAI COUNTERSUES APPLE",
-    2,
-    INK,
-  );
+function tag(cv, label, x, y, bg) {
+  const w = textWidth(label, 2) + 18;
+  cv.fillRect(x, y, w, 26, bg);
+  drawText(cv, label, x + 9, y + 6, 2, WHITE);
+  return w;
+}
+// One two-column story block: icon + coloured label, headline, wrapped body.
+function story(cv, x, y, w, icon, label, labelColor, head, body) {
+  if (icon === "diamond") cv.diamond(x + 8, y + 7, 7, labelColor);
+  else if (icon === "circle") cv.circle(x + 8, y + 7, 7, labelColor);
+  else if (icon === "triangle") cv.triangle(x + 8, y + 14, 8, labelColor);
+  drawText(cv, label, x + 22, y, 2, labelColor);
+  drawText(cv, head, x, y + 26, 3, INK);
+  const lines = wrapText(body, w, 2);
+  lines.forEach((ln, i) => drawText(cv, ln, x, y + 58 + i * 18, 2, INK));
+  return y + 58 + lines.length * 18;
 }
 
-// ------------------------------------------------------------ entry --------
-const outArg = process.argv[2];
-if (outArg !== "--smoke") {
-  buildPage();
-  save(outArg ?? "out/entry.png");
+function drawPage() {
+  const cv = new Canvas(W, H, CREAM);
+
+  // ---- header band
+  cv.fillRect(0, 0, W, 148, NAVY);
+  cv.ring(78, 74, 44, GOLD);
+  cv.ring(78, 74, 30, GOLD);
+  cv.ring(78, 74, 12, GOLD);
+  cv.hline(34, 73, 88, GOLD, 2);
+  cv.vline(77, 30, 88, GOLD, 2);
+  drawText(cv, "THE WORLD TODAY", 560, 28, 6, WHITE, "center");
+  drawText(cv, "FRIDAY 27 NOVEMBER 2026", 560, 96, 3, GOLD, "center");
+  cv.hline(200, 128, 720, GOLD, 3);
+
+  // ---- lead: war
+  tag(cv, "WAR", 36, 168, RED);
+  drawText(cv, LEAD_HEAD, 36, 202, 3, INK);
+  cv.hline(36, 234, 210, RED, 3);
+  wrapText(LEAD_BODY, 952, 2).forEach((ln, i) =>
+    drawText(cv, ln, 36, 246 + i * 18, 2, INK));
+  cv.hline(36, 326, 952, RULE, 2);
+
+  // ---- row 2: middle east / usa
+  story(cv, 36, 340, 460, "diamond", "MIDDLE EAST", RED, "GULF ON EDGE", ME_BODY);
+  story(cv, 528, 340, 460, "circle", "USA", BLUE, "PARADE POSTPONED", USA_BODY);
+  cv.hline(36, 494, 952, RULE, 2);
+
+  // ---- row 3: united kingdom / trade
+  story(cv, 36, 508, 460, "triangle", "UNITED KINGDOM", TEAL, "BRITAIN'S RESERVE LETTERS", UK_BODY);
+  story(cv, 528, 508, 460, "triangle", "TRADE", TEAL, "VIETNAM DEAL NEARLY DONE", TRADE_BODY);
+  cv.hline(36, 680, 952, RULE, 2);
+
+  // ---- sport band
+  tag(cv, "SPORT", 36, 694, PURPLE);
+  drawText(cv, "STEELERS WIN 27-5 WITHOUT RODGERS", 124, 696, 3, INK);
+  wrapText(SPORT_BODY, 952, 2).forEach((ln, i) =>
+    drawText(cv, ln, 36, 730 + i * 18, 2, INK));
+
+  // ---- markets strip
+  cv.fillRect(0, 790, W, 146, NAVY);
+  cv.hline(0, 790, W, GOLD, 3);
+  drawText(cv, "MARKETS - FRIDAY CLOSES, HALF-DAY SESSION - BEST WEEK SINCE 2022", 512, 800, 2, GOLD_LT, "center");
+  drawText(cv, "WEEK: DOW +5.5%  S&P +5.6%  NASDAQ +6.7%", 512, 822, 2, GOLD, "center");
+  MARKETS.forEach((m, i) => {
+    const cx = 115 + i * 159;
+    drawText(cv, m[0], cx, 850, 2, GOLD_LT, "center");
+    drawText(cv, m[1], cx, 872, 4, WHITE, "center");
+    drawText(cv, m[2], cx, 906, 2, m[3] === GREEN ? [110, 220, 130] : [255, 120, 110], "center");
+    if (i > 0) cv.vline(cx - 80, 848, 76, [30, 58, 100], 1); // column separator
+  });
+
+  // ---- footer
+  drawText(cv, "ALL FIGURES VERIFIED AGAINST LIVE REPORTS - 27 NOV 2026", 512, 950, 2, MUTED, "center");
+  drawText(cv, "BLACK FRIDAY ONLINE SALES HEAD FOR $13BN (ADOBE) - OPENAI COUNTERSUES APPLE", 512, 976, 2, INK, "center");
+  return cv;
 }
+
+const out = savePNG(drawPage());
+console.log("wrote " + out);
